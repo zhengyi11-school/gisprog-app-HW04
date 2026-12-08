@@ -4,17 +4,41 @@
 """
 
 from html import escape
+from pathlib import Path
+import sqlite3
 
-import leafmap
 import pandas as pd
-import plotly.express as px
 import solara
-from ipyleaflet import GeoJSON, Popup
+from ipyleaflet import GeoJSON, Map, Popup, TileLayer
 from ipywidgets import HTML
 
 from tdx import 取得即時資料, 即時模式, 快取分鐘
 
 縣市 = "Kaohsiung"
+所有行政區 = "所有行政區"
+未配對行政區 = "行政區未配對"
+資料夾 = Path(__file__).parent / "data"
+行政區檔案 = 資料夾 / "w9_kaohsiung.gpkg"
+if not 行政區檔案.is_file():
+    行政區檔案 = 資料夾 / "w9_kaohsiung_terrain.gpkg"
+
+
+def 讀取行政區():
+    """以唯讀方式取得站點代碼和行政區。"""
+    if not 行政區檔案.is_file():
+        return pd.DataFrame(columns=["StationUID", "行政區"])
+
+    with sqlite3.connect(行政區檔案.as_uri() + "?mode=ro&immutable=1", uri=True) as 連線:
+        對照 = pd.read_sql_query(
+            'SELECT StationUID, 鄉鎮市區 AS 行政區 FROM stations', 連線
+        )
+    對照["行政區"] = 對照["行政區"].str.strip().replace("", pd.NA)
+    return 對照.dropna().drop_duplicates()
+
+
+行政區對照 = 讀取行政區()
+已知行政區 = sorted(行政區對照["行政區"].unique())
+
 檢查秒數 = 60
 站況樣式 = {
     "空車": ("#D55E00", 9),
@@ -47,7 +71,13 @@ def 建立站點地圖(資料):
         return None
 
     中心點 = (有座標["緯度"].mean(), 有座標["經度"].mean())
-    地圖 = leafmap.Map(center=中心點, zoom=11)
+    底圖 = TileLayer(
+        name="臺灣通用電子地圖",
+        url="https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}",
+        attribution="© 內政部國土測繪中心",
+        max_zoom=20,
+    )
+    地圖 = Map(center=中心點, zoom=11, layers=(底圖,))
     地圖.layout.height = "480px"
     地圖.layout.width = "100%"
 
@@ -106,6 +136,88 @@ def 建立站點地圖(資料):
 門檻 = solara.reactive(0)
 
 
+def 計算站況(營運資料, 門檻值, 分組):
+    """彙總營運站的空站與滿站數，兩種比例都以營運站為分母。"""
+    計數資料 = 營運資料.assign(
+        空站=營運資料["可借車"].le(門檻值).fillna(False),
+        滿站=營運資料["可還空位"].eq(0).fillna(False),
+    )
+    統計 = 計數資料.groupby(分組).agg(
+        營運站數=("StationUID", "size"),
+        空站數=("空站", "sum"),
+        滿站數=("滿站", "sum"),
+    )
+    統計["空站比例"] = 統計["空站數"] / 統計["營運站數"]
+    統計["滿站比例"] = 統計["滿站數"] / 統計["營運站數"]
+    return 統計
+
+
+def 顯示行政區表格(統計, 選取區):
+    """將站數與比例放在同一列，凸顯目前選取的行政區。"""
+    欄位 = ["營運站數", "空站數", "空站比例", "滿站數", "滿站比例"]
+    表頭 = "".join(f'<th scope="col">{名稱}</th>' for 名稱 in ["行政區", *欄位])
+    資料列 = []
+    for 行政區, 數值 in 統計.iterrows():
+        已選取 = 行政區 == 選取區
+        標籤 = escape(行政區) + ("（已選取）" if 已選取 else "")
+        樣式 = ' class="selected-district"' if 已選取 else ""
+        儲存格 = []
+        for 名稱 in 欄位:
+            值 = 數值[名稱]
+            if 名稱.endswith("比例"):
+                文字 = f"{值:.1%}" if pd.notna(值) else "—"
+            else:
+                文字 = f"{值:,.0f}"
+            儲存格.append(
+                f'<td><span class="mobile-metric" aria-hidden="true">{名稱}</span>{文字}</td>'
+            )
+        資料列.append(f'<tr{樣式}><th scope="row">{標籤}</th>{"".join(儲存格)}</tr>')
+
+    solara.Style("""
+        .district-summary table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+        .district-summary th, .district-summary td { padding: 8px 12px; border-bottom: 1px solid #8885; }
+        .district-summary th[scope="row"] { text-align: left; font-weight: normal; }
+        .district-summary td { text-align: right; }
+        .district-summary .selected-district { background: #0072b220; }
+        .district-summary .selected-district th { font-weight: bold; }
+        .district-summary .mobile-metric { display: none; }
+
+        @media (max-width: 600px) {
+            .district-summary table { display: block; white-space: normal; }
+            .district-summary thead {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                overflow: hidden;
+                clip-path: inset(50%);
+            }
+            .district-summary tbody { display: block; }
+            .district-summary tr {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                padding: 8px 0;
+                border-bottom: 1px solid #8885;
+            }
+            .district-summary th[scope="row"] { grid-column: 1 / -1; font-weight: bold; }
+            .district-summary th, .district-summary td {
+                border: 0;
+                text-align: left;
+                overflow-wrap: anywhere;
+            }
+            .district-summary .mobile-metric { display: block; font-size: 0.85em; }
+        }
+    """)
+    solara.HTML(
+        tag="div",
+        classes=["district-summary"],
+        style="width: 100%; min-width: 0;",
+        unsafe_innerHTML=(
+            f'<table aria-label="各行政區站況"><thead><tr>{表頭}</tr></thead>'
+            f'<tbody>{"".join(資料列)}</tbody></table>'
+        ),
+    )
+
+
 def 格式化時間(時間):
     return 時間.strftime("%Y-%m-%d %H:%M:%S") if pd.notna(時間) else "無資料"
 
@@ -113,65 +225,86 @@ def 格式化時間(時間):
 @solara.component
 def Page():
     資料 = use_定時檢查()
-    站點資料 = 資料["表"]
-    地圖 = solara.use_memo(lambda: 建立站點地圖(站點資料), [id(站點資料)])
+    原始站點 = 資料["表"]
+    站點資料 = solara.use_memo(
+        lambda: 原始站點.merge(行政區對照, on="StationUID", how="left", validate="many_to_one")
+        .fillna({"行政區": 未配對行政區}),
+        [id(原始站點)],
+    )
+    有未配對 = bool(站點資料["行政區"].eq(未配對行政區).any())
+    各區 = 已知行政區 + ([未配對行政區] if 有未配對 else [])
+    選項 = [所有行政區] + 各區
+    選取區, 設定選取區 = solara.use_state(所有行政區)
+    顯示區 = 選取區 if 選取區 in 選項 else 所有行政區
+
+    def 取得顯示站點():
+        if 顯示區 == 所有行政區:
+            return 站點資料
+        return 站點資料[站點資料["行政區"] == 顯示區]
+
+    顯示站點 = solara.use_memo(取得顯示站點, [id(站點資料), 顯示區])
+    地圖 = solara.use_memo(lambda: 建立站點地圖(顯示站點), [id(顯示站點)])
     營運資料 = 站點資料[站點資料["ServiceStatus"] == 1]
-    站數 = len(營運資料)
-    空車站數 = int((營運資料["可借車"] == 0).sum())
+    顯示營運站 = 顯示站點[顯示站點["ServiceStatus"] == 1]
+    站數 = len(顯示營運站)
+    空車站數 = int(顯示營運站["可借車"].eq(0).sum())
+    滿站數 = int(顯示營運站["可還空位"].eq(0).sum())
     空車比例 = f"{空車站數 / 站數:.1%}" if 站數 else "無營運站"
+    滿站比例 = f"{滿站數 / 站數:.1%}" if 站數 else "無營運站"
 
-    solara.Title("高雄 YouBike 空站觀察")
-    solara.Markdown("# 高雄 YouBike 空站觀察")
-    來源 = "TDX 高雄 YouBike 快照" if 資料["抓取時間"] is None else "TDX 高雄 YouBike 即時資料"
-    solara.Markdown(
-        f"資料來源為 **{來源}**。  \n"
-        f"借還車資料時間為 **{格式化時間(資料['資料時間'])}**（臺灣時間）。"
-    )
-    if 即時模式:
+    with solara.Column(style={"width": "100%", "min-width": "0"}):
+        solara.Title("高雄 YouBike 空站觀察")
+        solara.Markdown("# 高雄 YouBike 空站觀察")
+        來源 = "TDX 高雄 YouBike 快照" if 資料["抓取時間"] is None else "TDX 高雄 YouBike 即時資料"
         solara.Markdown(
-            f"下次可更新時間為 **{格式化時間(資料['下次更新'])}**（臺灣時間）。  \n"
-            f"借還車資料通常每 **{快取分鐘} 分鐘**更新一次。"
-            f"頁面開啟時每 **{檢查秒數} 秒**檢查一次共用快取。"
+            f"資料來源為 **{來源}**。  \n"
+            f"借還車資料時間為 **{格式化時間(資料['資料時間'])}**（臺灣時間）。"
         )
-    else:
-        solara.Markdown("下次更新時間與更新頻率皆不適用，目前顯示固定快照。")
-    if 資料["錯誤"]:
-        solara.Warning(f"{資料['錯誤']}。目前顯示先前取得的資料。")
+        if 即時模式:
+            solara.Markdown(
+                f"下次可更新時間為 **{格式化時間(資料['下次更新'])}**（臺灣時間）。  \n"
+                f"借還車資料通常每 **{快取分鐘} 分鐘**更新一次。"
+                f"頁面開啟時每 **{檢查秒數} 秒**檢查一次共用快取。"
+            )
+        else:
+            solara.Markdown("下次更新時間與更新頻率皆不適用，目前顯示固定快照。")
+        if 資料["錯誤"]:
+            solara.Warning(f"{資料['錯誤']}。目前顯示先前取得的資料。")
 
-    solara.Markdown("## 高雄市站點地圖")
-    solara.Markdown(
-        "🟠 **空車（最大）**　🔵 **滿站（中大）**　"
-        "🟢 **正常（中小）**　⚫ **暫停營運（最小）**"
-    )
-    if 地圖 is None:
-        solara.Markdown("目前沒有可用座標的站點。")
-    else:
-        solara.display(地圖)
+        if 行政區對照.empty:
+            solara.Warning("找不到站點行政區對照，目前仍可查看全市站點。")
+        else:
+            solara.Markdown(f"行政區來源為 `{行政區檔案.name}`，以 StationUID 配對。")
+        solara.Select("行政區", value=顯示區, values=選項, on_value=設定選取區)
 
-    with solara.ColumnsResponsive(default=12, small=[6, 6]):
-        with solara.Card("空車站數"):
-            solara.Markdown(f"## {空車站數:,} 站")
-        with solara.Card("空車比例"):
-            solara.Markdown(f"## {空車比例}")
-    solara.Markdown(
-        f"空車比例為可借車 0 台的營運站數 ÷ 全部營運站數（{站數:,} 站）。"
-    )
+        solara.Markdown(f"## {顯示區}站點地圖")
+        solara.Markdown(
+            "🟠 **空車（最大）**　🔵 **滿站（中大）**　"
+            "🟢 **正常（中小）**　⚫ **暫停營運（最小）**"
+        )
+        if 地圖 is None:
+            solara.Markdown("目前沒有可用座標的站點。")
+        else:
+            solara.display(地圖)
 
-    solara.Markdown("## 全市空站比例")
-    solara.SliderInt("空站門檻（可借車數上限）", value=門檻, min=0, max=5)
-    空站數 = int((營運資料["可借車"].fillna(0) <= 門檻.value).sum())
-    空站比例 = 空站數 / 站數 if 站數 else 0
-    圖 = px.bar(
-        pd.DataFrame({"範圍": ["高雄市"], "空站比例": [空站比例]}),
-        x="空站比例",
-        y="範圍",
-        orientation="h",
-        labels={"範圍": "", "空站比例": "空站比例"},
-    )
-    圖.update_layout(
-        margin={"l": 90, "r": 20, "t": 10, "b": 55},
-        xaxis={"tickformat": ".0%", "range": [0, min(1, max(空站比例 * 1.1, 0.05))]},
-        height=200,
-    )
-    solara.FigurePlotly(圖)
-    solara.Markdown(f"符合門檻的營運站有 {空站數:,} 站。底圖來源為 © OpenStreetMap contributors。")
+        with solara.ColumnsResponsive(default=12, small=[6, 6]):
+            with solara.Card("空車站數"):
+                solara.Markdown(f"## {空車站數:,} 站")
+            with solara.Card("空車比例"):
+                solara.Markdown(f"## {空車比例}")
+            with solara.Card("滿站數"):
+                solara.Markdown(f"## {滿站數:,} 站")
+            with solara.Card("滿站比例"):
+                solara.Markdown(f"## {滿站比例}")
+        solara.Markdown(
+            f"分母為目前範圍的營運站數（{站數:,} 站）。空車比例以可借車 0 台的營運站為分子，"
+            "滿站比例以可還空位 0 位的營運站為分子。"
+        )
+
+        solara.Markdown("## 各行政區站況比較")
+        solara.SliderInt("空站門檻（可借車數上限）", value=門檻, min=0, max=5)
+        solara.Markdown(f"表格中的空站為可借車 ≤ {門檻.value} 台的營運站。")
+        各區統計 = 計算站況(營運資料, 門檻.value, "行政區").reindex(各區)
+        站數欄 = ["營運站數", "空站數", "滿站數"]
+        各區統計[站數欄] = 各區統計[站數欄].fillna(0).astype(int)
+        顯示行政區表格(各區統計, 顯示區)

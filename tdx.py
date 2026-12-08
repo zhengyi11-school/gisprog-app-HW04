@@ -77,7 +77,7 @@ def _呼叫(種類, 縣市, 欄位):
             "gzip_KB": round(int(r.headers.get("Content-Length", 0)) / 1024, 1),  # 扣點以 gzip 後的量計算
         }
         呼叫紀錄.append(紀錄)
-        print("TDX 呼叫", 紀錄, flush=True)  # 印在終端機與 Render 的 Logs，方便核對次數
+        print(f"TDX 資料 API 累計讀取 {len(呼叫紀錄)} 次", 紀錄, flush=True)
         if r.status_code == 401 and 第幾次 == 0:
             continue  # token 失效：換新的再試一次
         r.raise_for_status()
@@ -198,6 +198,7 @@ def 取得即時資料(縣市, *, 使用快照=False):
             快取["即時"] = _整理即時(_讀快照("Availability", 縣市))
             快取["抓取時間"] = None
             快取["錯誤"] = None
+            print(f"已載入快照，TDX 資料 API 累計讀取 {len(呼叫紀錄)} 次", flush=True)
         即時, 站點 = 快取["即時"], 快取["站點"]
         # 只有原始資料換新時才重新合併，讓所有頁面共用同一份結果。
         原資料 = 快取.get("合併前資料")
