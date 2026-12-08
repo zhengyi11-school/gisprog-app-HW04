@@ -35,7 +35,7 @@ API_BASE = "https://tdx.transportdata.tw/api/basic/v2/Bike"
 站點欄位 = "StationUID,StationID,StationName,StationPosition,BikesCapacity"
 
 _token = {"value": None, "expires": 0.0}
-_快取 = {}  # 縣市代碼 → 這個縣市的站點、即時資料、抓取時間、錯誤訊息
+_快取 = {}  # 縣市代碼與資料模式 → 這個縣市的站點、即時資料、抓取時間、錯誤訊息
 _鎖 = threading.Lock()  # 同一時間只讓一個使用者去更新快取，其他人等它更新完直接用
 呼叫紀錄 = []  # 這次啟動後的每一次 API 呼叫（時間、種類、狀態碼、gzip KB），用來核對會員中心的使用統計
 
@@ -181,23 +181,28 @@ def _更新即時(快取, 縣市, 現在):
             快取["抓取時間"] = None
 
 
-def 取得即時資料(縣市):
+def 取得即時資料(縣市, *, 使用快照=False):
     """回傳一個 dict：合併好的站點表與資料時間等資訊。快取還沒過期就直接回傳，不會呼叫 API。"""
+    使用即時資料 = 即時模式 and not 使用快照
     with _鎖:
-        快取 = _快取.setdefault(縣市, {})
+        快取 = _快取.setdefault((縣市, 使用即時資料), {})
         現在 = datetime.now(TW)
-        if 即時模式:
+        if 使用即時資料:
             _更新站點(快取, 縣市, 現在)
             _更新即時(快取, 縣市, 現在)
         elif "即時" not in 快取:  # 開發模式：只讀一次快照，之後都用記憶體裡的
-            快取["站點"] = _整理站點(_讀快照("Station", 縣市))
+            站點快照 = _讀快照("Station", 縣市)
+            快取["站點"] = _整理站點(站點快照)
+            站點時間 = pd.to_datetime([站.get("UpdateTime") for 站 in 站點快照], utc=True)
+            快取["站點資料時間"] = 站點時間.max().tz_convert(TW) if 站點時間.notna().any() else None
             快取["即時"] = _整理即時(_讀快照("Availability", 縣市))
             快取["抓取時間"] = None
             快取["錯誤"] = None
         即時, 站點 = 快取["即時"], 快取["站點"]
         錯誤 = 快取.get("錯誤")
         抓取時間 = 快取.get("抓取時間")
-        下次更新 = 快取.get("下次更新") if 即時模式 else None
+        下次更新 = 快取.get("下次更新")
+        站點資料時間 = 快取.get("站點資料時間")
 
     表 = 即時.merge(站點, on="StationUID", how="left", indicator=True)
     沒有座標 = int((表["_merge"] == "left_only").sum())  # 即時資料有、站點資料沒有：新設站或代碼不一致
@@ -206,6 +211,7 @@ def 取得即時資料(縣市):
     return {
         "表": 表,
         "資料時間": 即時["UpdateTime"].max(),  # TDX 平臺的更新時間（不是我們抓取的時間）
+        "站點資料時間": 站點資料時間,
         "抓取時間": 抓取時間,  # None 表示目前顯示的是快照
         "下次更新": 下次更新,
         "錯誤": 錯誤,
