@@ -6,3 +6,4 @@ plotly==7.1.0
 anywidget==0.11.0
 leafmap==0.63.1
 requests==2.34.2
+psycopg[binary]==3.2.13
