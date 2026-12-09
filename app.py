@@ -3,13 +3,14 @@
 執行方式：在終端機輸入 solara run app.py
 """
 
+from functools import partial
 from html import escape
 from pathlib import Path
 import sqlite3
 
 import pandas as pd
 import solara
-from ipyleaflet import GeoJSON, Map, Popup, TileLayer
+from ipyleaflet import DivIcon, LayerGroup, Map, Marker, Popup, TileLayer
 from ipywidgets import HTML
 
 from tdx import 取得即時資料, 即時模式, 快取分鐘
@@ -41,11 +42,22 @@ def 讀取行政區():
 
 檢查秒數 = 60
 站況樣式 = {
-    "空車": ("#D55E00", 9),
-    "滿站": ("#0072B2", 7),
-    "正常": ("#009E73", 5),
-    "暫停營運": ("#505050", 3),
+    "空車": ("空站", "#D55E00", "polygon(50% 0, 100% 50%, 50% 100%, 0 50%)"),
+    "滿站": ("滿車", "#0072B2", "inset(0)"),
+    "正常": ("正常", "#009E73", "circle(50%)"),
+    "暫停營運": ("暫停營運", "#505050", "polygon(50% 0, 100% 100%, 0 100%)"),
 }
+標記大小 = 16
+
+
+def 站況符號(顏色, 形狀):
+    """地圖和圖例共用同一個等尺寸符號。"""
+    return (
+        f'<span aria-hidden="true" style="display:inline-block;vertical-align:middle;'
+        f'width:{標記大小}px;height:{標記大小}px;background:#202020;clip-path:{形狀}">'
+        f'<span style="display:block;width:100%;height:100%;background:{顏色};'
+        f'clip-path:{形狀};transform:scale(.78)"></span></span>'
+    )
 
 # 快照只在啟動時讀取。即時模式由開啟的頁面讀取共用快取。
 快照 = None if 即時模式 else 取得即時資料(縣市)
@@ -84,42 +96,38 @@ def 建立站點地圖(資料):
     站點資訊 = HTML()
     彈出視窗 = Popup(child=站點資訊, close_button=True, auto_close=True)
 
-    def 顯示站點(feature, **事件):
-        站 = feature["properties"]
-        經度, 緯度 = feature["geometry"]["coordinates"]
+    def 顯示站點(站, 標籤, **事件):
+        可借車 = 站["可借車"]
+        可還空位 = 站["可還空位"]
+        借車文字 = f"{可借車} 台" if pd.notna(可借車) else "無資料"
+        還車文字 = f"{可還空位} 位" if pd.notna(可還空位) else "無資料"
         站點資訊.value = (
             f"<strong>{escape(站['站名'])}</strong><br>"
-            f"{站['狀態']}<br>可借車 {站['可借車']} 台<br>可還空位 {站['可還空位']} 位"
+            f"{標籤}<br>可借車 {借車文字}<br>可還空位 {還車文字}"
         )
-        彈出視窗.location = (緯度, 經度)
+        彈出視窗.location = (站["緯度"], 站["經度"])
         if 彈出視窗 in 地圖.layers:
             地圖.remove(彈出視窗)
         地圖.add(彈出視窗)
 
-    for 狀態, (顏色, 半徑) in 站況樣式.items():
-        站點 = 有座標[有座標["狀態"] == 狀態]
-        點位 = []
-        for 站 in 站點.to_dict("records"):
-            點位.append({
-                "type": "Feature",
-                "geometry": {"type": "Point", "coordinates": [站["經度"], 站["緯度"]]},
-                "properties": {
-                    "站名": 站["站名"],
-                    "狀態": 狀態,
-                    "可借車": str(站["可借車"]) if pd.notna(站["可借車"]) else "無資料",
-                    "可還空位": str(站["可還空位"]) if pd.notna(站["可還空位"]) else "無資料",
-                },
-            })
-        圖層 = GeoJSON(
-            name=狀態,
-            data={"type": "FeatureCollection", "features": 點位},
-            point_style={
-                "radius": 半徑, "color": "#202020", "weight": 1,
-                "fillColor": 顏色, "fillOpacity": 0.9,
-            },
+    for 狀態, (標籤, 顏色, 形狀) in 站況樣式.items():
+        圖示 = DivIcon(
+            html=f'<span class="station-marker-symbol">{站況符號(顏色, 形狀)}</span>',
+            icon_size=(標記大小, 標記大小),
+            icon_anchor=(標記大小 // 2, 標記大小 // 2),
         )
-        圖層.on_click(顯示站點)
-        地圖.add(圖層)
+        站點 = 有座標[有座標["狀態"] == 狀態]
+        標記們 = []
+        for 站 in 站點.to_dict("records"):
+            標記 = Marker(
+                location=(站["緯度"], 站["經度"]),
+                title=f"{站['站名']}（{標籤}）",
+                icon=圖示,
+                draggable=False,
+            )
+            標記.on_click(partial(顯示站點, 站, 標籤))
+            標記們.append(標記)
+        地圖.add(LayerGroup(name=標籤, layers=標記們))
 
     # 依篩選後站點範圍取景，並留一點邊界，避免邊緣站點被切掉。
     緯度留白 = max((有座標["緯度"].max() - 有座標["緯度"].min()) * 0.08, 0.003)
@@ -253,8 +261,8 @@ def Page():
     滿站比例 = f"{滿站數 / 站數:.1%}" if 站數 else "無營運站"
 
     with solara.Column(style={"width": "100%", "min-width": "0"}):
-        solara.Title("高雄 YouBike 空站觀察")
-        solara.Markdown("# 高雄 YouBike 空站觀察")
+        solara.Title("高雄Youbike站點即時空站與滿站資訊")
+        solara.Markdown("# 高雄Youbike站點即時空站與滿站資訊")
         來源 = "TDX 高雄 YouBike 快照" if 資料["抓取時間"] is None else "TDX 高雄 YouBike 即時資料"
         solara.Markdown(
             f"資料來源為 **{來源}**。  \n"
@@ -278,9 +286,20 @@ def Page():
         solara.Select("行政區", value=顯示區, values=選項, on_value=設定選取區)
 
         solara.Markdown(f"## {顯示區}站點地圖")
-        solara.Markdown(
-            "🟠 **空車（最大）**　🔵 **滿站（中大）**　"
-            "🟢 **正常（中小）**　⚫ **暫停營運（最小）**"
+        solara.Style("""
+            .leaflet-div-icon:has(.station-marker-symbol) {
+                background: transparent;
+                border: 0;
+            }
+            .station-marker-symbol { display: flex; }
+        """)
+        圖例項目 = [
+            f'<span style="white-space:nowrap">{站況符號(顏色, 形狀)} {標籤}</span>'
+            for 標籤, 顏色, 形狀 in 站況樣式.values()
+        ]
+        solara.HTML(
+            style="display:flex;flex-wrap:wrap;gap:8px 16px;",
+            unsafe_innerHTML="".join(圖例項目),
         )
         if 地圖 is None:
             solara.Markdown("目前沒有可用座標的站點。")
